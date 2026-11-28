@@ -1,3 +1,13 @@
+turnkey-opencart-19.1 (1) turnkey; urgency=medium
+
+  * Ask for a reachable store address during first login and retain it when
+    reconfiguring, so customers can open the storefront.
+  * Use the administrator's selected email for the default store contact and
+    sender while preserving separately customized store addresses.
+  * Enable the local mail transport for app email, including password resets.
+
+ -- Liraz Siri <liraz@liraz.org>  Sat, 28 Nov 2026 15:14:38 +0800
+
 turnkey-opencart-19.0.3 (1) turnkey; urgency=medium
 
   * Highlights:

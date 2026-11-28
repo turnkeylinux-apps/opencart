@@ -34,6 +34,10 @@ FLUSH PRIVILEGES;"
 
 cd $WEBROOT/install
 php cli_install.php install --db_hostname localhost --db_username $DB_USER --db_port 3306 --db_database $DB_NAME --db_driver mysqli --db_password $DB_PASS --username admin --password turnkey --email admin@example.com --http_server $DOMAIN/
+# Enable OpenCart's PHP mail adapter so Postfix can deliver app email.
+# Configure this only at image build time; later store settings remain owned
+# by the administrator.
+$MYSQL_BATCH --execute "UPDATE $DB_NAME.oc_setting SET value='mail' WHERE store_id=0 AND code='config' AND \`key\`='config_mail_engine' AND value='';"
 rm -r $WEBROOT/install
 mv $WEBROOT/system/storage $STORAGE
 sed -i "s|'DIR_STORAGE', DIR_SYSTEM . 'storage/'|'DIR_STORAGE', '$STORAGE/'|" $WEBROOT/config.php

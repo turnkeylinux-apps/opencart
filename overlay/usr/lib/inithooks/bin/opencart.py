@@ -4,12 +4,16 @@
 Option:
     --pass=     unless provided, will ask interactively
     --email=    unless provided, will ask interactively
-    --domain=   unless provided, will ask interactively
-                DEFAULT="www.example.com"
+    --domain=   hostname or IP address visitors use to open the store;
+                unless provided, will ask interactively
 """
 
 import sys
 import getopt
+import ipaddress
+import os
+import re
+from urllib.parse import urlsplit
 from libinithooks import inithooks_cache
 
 from libinithooks.dialog_wrapper import Dialog
@@ -25,7 +29,43 @@ def usage(s=None):
     sys.exit(1)
 
 
-DEFAULT_DOMAIN = "www.example.com"
+def store_address(value):
+    """Validate the HTTPS authority used by visitors to the store."""
+    error = "Enter the hostname or IP address people use to open the store."
+    value = value.strip()
+    if value.upper() == 'DEFAULT':
+        return None, error
+    try:
+        address = urlsplit(value if '://' in value else '//' + value)
+        host, port = address.hostname, address.port
+    except ValueError:
+        return None, error
+    if (not host or port == 0 or address.scheme not in ('', 'https') or
+            address.username or address.password or address.path not in ('', '/') or
+            address.query or address.fragment):
+        return None, error
+    host = host.lower().rstrip('.')
+    if host in ('localhost', 'example.com', 'www.example.com'):
+        return None, error
+    try:
+        ip = ipaddress.ip_address(host)
+        host = f'[{ip}]' if ip.version == 6 else str(ip)
+    except ValueError:
+        if (len(host) > 253 or not all(re.fullmatch(
+                r'(?!-)[a-z0-9-]{1,63}(?<!-)', label) for label in host.split('.'))):
+            return None, error
+    return host + (f':{port}' if port and port != 443 else ''), None
+
+
+def update_configuration(path, pattern, replacement):
+    """Replace required settings without interpreting the address as sed code."""
+    with open(path, encoding='utf-8') as source:
+        contents = source.read()
+    contents, count = re.subn(pattern, replacement, contents, flags=re.MULTILINE)
+    if not count:
+        raise RuntimeError(f'Expected configuration was not found in {path}')
+    with open(path, 'w', encoding='utf-8') as target:
+        target.write(contents)
 
 
 def main():
@@ -59,39 +99,52 @@ def main():
         if 'd' not in locals():
             d = Dialog('TurnKey Linux - First boot configuration')
 
+        m = MySQL()
+        users = m.execute(
+            'SELECT email FROM opencart.oc_user WHERE username="admin"',
+            output=True,
+        )
+        current_email = users[0]['email'] if users and users[0]['email'] else ''
         email = d.get_email(
             "OpenCart Email",
             "Enter email address for the OpenCart 'admin' account.",
-            "admin@example.com")
+            current_email or "admin@example.com")
 
-    inithooks_cache.write('APP_EMAIL', email)
-
+    if domain.upper() == 'DEFAULT' and os.environ.get('_TURNKEY_INIT') and sys.stdin.isatty():
+        domain = ''
     if not domain:
         if 'd' not in locals():
             d = Dialog('TurnKey Linux - First boot configuration')
-        domain = d.get_input(
-                "OpenCart domain",
-                "Enter domain to serve OpenCart",
-                DEFAULT_DOMAIN)
+        current, _ = store_address(inithooks_cache.read('APP_DOMAIN') or '')
+        while True:
+            value = d.get_input(
+                "OpenCart address",
+                "Enter the hostname or IP address customers will use to open "
+                "the store. Change it later in Advanced Menu > Reconfigure.",
+                current or '')
+            domain, error = store_address(value)
+            if not error:
+                break
+            d.error(error)
+    else:
+        domain, error = store_address(domain)
+        if error:
+            print('Invalid OpenCart address: ' + error, file=sys.stderr)
+            sys.exit(1)
 
-    if domain == "DEFAULT":
-        domain = DEFAULT_DOMAIN
-
-    inithooks_cache.write('APP_DOMAIN', domain)
-    
-    subprocess.run(["sed", "-ri",
-        "s|('HTTP(S?)_SERVER',) '.*'|\\1 'https\\L\\2://%s/'|g" % domain,
-        "/var/www/opencart/config.php"], check=True)
-    subprocess.run(["sed", "-ri",
-        "s|('HTTP(S?)_SERVER',) '.*'|\\1 'https\\L\\2://%s/turnkey_admin/'|g" % domain, 
-        "/var/www/opencart/turnkey_admin/config.php"], check=True)
-    subprocess.run(["sed", "-ri",
-        "s|('HTTP(S?)_CATALOG',) '.*'|\\1 'https\\L\\2://%s/'|g" % domain,
-        "/var/www/opencart/turnkey_admin/config.php"], check=True)
-
+    store = 'https://' + domain + '/'
+    admin = store + 'turnkey_admin/'
+    update_configuration('/var/www/opencart/config.php',
+        r"('HTTPS?_SERVER',\s*)'[^']*'", lambda match: match.group(1) + repr(store))
+    update_configuration('/var/www/opencart/turnkey_admin/config.php',
+        r"('HTTPS?_SERVER',\s*)'[^']*'", lambda match: match.group(1) + repr(admin))
+    update_configuration('/var/www/opencart/turnkey_admin/config.php',
+        r"('HTTPS?_CATALOG',\s*)'[^']*'", lambda match: match.group(1) + repr(store))
     apache_conf = "/etc/apache2/sites-available/opencart.conf"
-    subprocess.run(["sed", "-i", "\|RewriteRule|s|https://.*|https://%s/\$1 [R,L]|" % domain, apache_conf], check=True)
-    subprocess.run(["sed", "-i", "\|RewriteCond|s|!^.*|!^%s$|" % domain, apache_conf], check=True)
+    update_configuration(apache_conf, r'^(\s*RewriteRule\s+\^/\(\.\*\)\s+)https://\S+',
+        lambda match: match.group(1) + store + '$1')
+    update_configuration(apache_conf, r'^(\s*RewriteCond\s+%\{HTTP_HOST\}\s+)!\^.*\$',
+        lambda match: match.group(1) + '!^' + re.escape(domain) + '$')
     subprocess.run(["service", "apache2", "restart"], check=True)
 
     password_hash = subprocess.run(
@@ -103,8 +156,19 @@ def main():
     ).stdout
 
     m = MySQL()
+    # Keep the default store contact/sender aligned with the administrator
+    # while preserving an independently configured store address.
+    m.execute(
+        'UPDATE opencart.oc_setting SET value=%s '
+        'WHERE store_id=0 AND code="config" AND `key`="config_email" '
+        'AND (value=%s OR value=(SELECT email FROM opencart.oc_user '
+        'WHERE username="admin"))',
+        (email, 'admin@example.com'),
+    )
     m.execute('UPDATE opencart.oc_user SET email=%s WHERE username="admin"', (email,))
     m.execute('UPDATE opencart.oc_user SET password=%s WHERE username="admin"', (password_hash,))
+    inithooks_cache.write('APP_EMAIL', email)
+    inithooks_cache.write('APP_DOMAIN', domain)
 
 if __name__ == "__main__":
     main()
